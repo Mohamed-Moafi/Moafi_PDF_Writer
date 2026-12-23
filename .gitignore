@@ -1,0 +1,20 @@
+# Virtual environments
+.venv/
+venv/
+
+# PyInstaller build artifacts (dist/Moafi_PDF_Writer.exe is published in GitHub Releases)
+build/
+dist/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Pytest cache
+.pytest_cache/
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
