@@ -1,0 +1,148 @@
+name: Build & Release Windows Exe
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name'
+        required: false
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Run automated pytest suite
+        shell: pwsh
+        run: pytest -v
+
+      - name: Build single-file Moafi_PDF_Writer.exe
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean --onefile --windowed `
+            --name Moafi_PDF_Writer `
+            --icon assets\icon.ico `
+            --version-file version_info.txt `
+            --add-data "assets;assets" `
+            --collect-all pymupdf `
+            --hidden-import pypdf `
+            --hidden-import PIL._tkinter_finder `
+            main.py
+
+      - name: Verify executable smoke test & PE properties
+        shell: pwsh
+        run: |
+          $exe = Resolve-Path "dist\Moafi_PDF_Writer.exe"
+          $size = (Get-Item $exe).Length
+          $sizeMb = [math]::Round($size / 1MB, 2)
+          $sha = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          Write-Host "EXE_SIZE_BYTES=$size ($sizeMb MB)"
+          Write-Host "EXE_SHA256=$sha"
+          "EXE_SIZE_BYTES=$size" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "EXE_SIZE_MB=$sizeMb" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "EXE_SHA256=$sha" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          python -c @"
+          import pefile
+          pe = pefile.PE(r'dist\Moafi_PDF_Writer.exe')
+          props = {}
+          for fi in pe.FileInfo:
+              for entry in fi:
+                  if entry.Key == b'StringFileInfo':
+                      for st in entry.StringTable:
+                          for k, v in st.entries.items():
+                              props[k.decode('utf-8', 'replace')] = v.decode('utf-8', 'replace')
+          print(props)
+          assert props.get('ProductName') == 'Moafi_PDF_Writer'
+          assert 'Moafi_PDF_Writer' in props.get('FileDescription', '')
+          assert props.get('OriginalFilename') == 'Moafi_PDF_Writer.exe'
+          assert props.get('FileVersion') == '1.0.0.0'
+          print('PE_OK')
+          "@
+
+          $smokeOut = Join-Path $PWD "smoke_win.json"
+          $proc = Start-Process -FilePath $exe -ArgumentList "--smoke-test", "`"$smokeOut`"" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "Smoke test exited with $($proc.ExitCode)" }
+          $json = Get-Content $smokeOut -Raw -Encoding utf8
+          Write-Host $json
+          $data = $json | ConvertFrom-Json
+          if ($data.status -ne 'ok' -or -not $data.frozen -or $data.tool_count -ne 15) {
+            throw "Smoke test verification failed!"
+          }
+          Remove-Item $smokeOut -Force
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+          } else {
+            $tag = "${{ inputs.tag }}"
+            if (-not $tag) { $tag = "v1.0.0" }
+          }
+
+          $notes = @"
+          # Moafi_PDF_Writer $tag
+
+          برنامج سطح مكتب متكامل لنظام Windows لمعالجة ملفات PDF **محلياً بنسبة 100% بدون إنترنت**، بواجهة عربية (RTL) وتبديل فوري للإنجليزية (LTR)، وتصميم احترافي باللونين الكحلي والذهبي (وضع فاتح وداكن).
+
+          > **الخصوصية والأمان:** لا يقوم البرنامج بأي اتصال بالإنترنت، ولا يرفع أي ملفات، ولا يحتوي على أي تتبع أو إرسال بيانات.
+
+          ## التنزيل والتشغيل (Windows 64-bit)
+          - نزّل ملف **`Moafi_PDF_Writer.exe`** من قسم **Assets** بالأسفل (**$env:EXE_SIZE_MB MB** / $env:EXE_SIZE_BYTES bytes).
+          - يعمل مباشرةً بالنقر المزدوج (Double-click) **بدون تثبيت، وبدون Python، وبدون إنترنت، وبدون صلاحيات مسؤول**.
+          - **ملاحظة SmartScreen:** في أول تشغيل قد تظهر رسالة Windows Defender SmartScreen لأن الملف غير موقّع بشهادة تجارية؛ اضغط **More info** ثم **Run anyway**.
+
+          ### بصمة التحقق (SHA-256)
+          ````text
+          $env:EXE_SHA256  Moafi_PDF_Writer.exe
+          ````
+
+          ## الأدوات المتضمنة (15 أداة محلية)
+          1. دمج ملفات PDF مع إعادة الترتيب بالسحب.
+          2. تقسيم PDF (حسب النطاقات، كل N صفحة، أو استخراج صفحات محددة).
+          3. ضغط PDF بثلاث مستويات جودة مع مقارنة الحجم قبل وبعد.
+          4. تدوير الصفحات (المحددة أو الكل: 90° / 180° / 270°).
+          5. حذف وإعادة ترتيب الصفحات بصرياً بالمصغرات.
+          6. ترقيم الصفحات (عربي / إنجليزي) بخيارات الموضع والتنسيق.
+          7. العلامة المائية النصية (عربي/إنجليزي) أو الصورة مع تحكم بالشفافية والزاوية والتكرار.
+          8. الحماية بكلمة مرور (AES-256 مع صلاحيات) وفك القفل عند توفر كلمة المرور.
+          9. استخراج النص إلى ملف TXT بترميز UTF-8 مع الحفاظ على النص العربي.
+          10. استخراج الصور المضمنة إلى مجلد مستقل.
+          11. تحويل الصور (JPG, PNG, BMP, WEBP, TIFF) إلى ملف PDF واحد.
+          12. تحويل صفحات PDF إلى صور (PNG / JPG) بدقة DPI قابلة للاختيار.
+          13. توقيع PDF بصورة توقيع أو اسم مكتوب مع تحديد الموضع بالنقر على المعاينة.
+          14. عارض معلومات PDF ومحرر البيانات الوصفية (العنوان، المؤلف، الموضوع، الكلمات المفتاحية).
+          15. المعالجة الجماعية (ضغط، تدوير، علامة مائية) لعدة ملفات دفعة واحدة.
+
+          ---
+
+          ### English Summary
+          **Moafi_PDF_Writer $tag** is a standalone, 100% offline Windows 64-bit PDF toolkit built natively on Windows (`windows-latest`) with all 15 tools, Arabic RTL default UI + English LTR toggle, Navy & Gold light/dark themes, background threading with progress/cancel, native drag-and-drop, and non-destructive saving.
+          "@
+
+          $notes | Out-File -FilePath release_notes.md -Encoding utf8
+          gh release create $tag dist\Moafi_PDF_Writer.exe --title "Moafi_PDF_Writer $tag" --notes-file release_notes.md --target main
